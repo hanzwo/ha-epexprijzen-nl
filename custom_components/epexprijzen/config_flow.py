@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from typing import Any
 
-import aiohttp
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.core import callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -16,8 +14,8 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
+from .api import APIError, get_api
 from .const import (
-    API_URL,
     CONF_INTERVAL,
     CONF_PROVIDER,
     DOMAIN,
@@ -60,20 +58,12 @@ def _build_schema(
     )
 
 
-async def _test_connection(hass: Any, provider: str, interval: str) -> str | None:
+async def _test_connection(hass: HomeAssistant, provider: str, interval: str) -> str | None:
     """Return an error key if the connection fails, otherwise None."""
-    url = API_URL.format(provider=provider, interval=interval)
-    session = async_get_clientsession(hass)
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            if "today" not in data:
-                return "invalid_response"
-    except aiohttp.ClientResponseError:
-        return "cannot_connect"
-    except aiohttp.ClientError:
-        return "cannot_connect"
+        await get_api(hass).async_get_prices(provider, interval)
+    except APIError as err:
+        return err.error_key
     return None
 
 
@@ -132,8 +122,9 @@ class EpexPrijzenOptionsFlow(OptionsFlow):
         """Manage the options."""
         errors: dict[str, str] = {}
 
-        current_provider = self.config_entry.data.get(CONF_PROVIDER, "anwb-energie")
-        current_interval = self.config_entry.data.get(CONF_INTERVAL, INTERVAL_HOURLY)
+        config = {**self.config_entry.data, **self.config_entry.options}
+        current_provider = config.get(CONF_PROVIDER, "anwb-energie")
+        current_interval = config.get(CONF_INTERVAL, INTERVAL_HOURLY)
 
         if user_input is not None:
             provider = user_input[CONF_PROVIDER]

@@ -12,6 +12,8 @@
     },
     "error": {
       "cannot_connect": "Kan geen verbinding maken met epexprijzen.nl. Controleer je internetverbinding.",
+      "rate_limited": "De API-verzoeklimiet is bereikt. Probeer het later opnieuw.",
+      "unknown_provider": "Deze leverancier of combinatie met het prijsinterval wordt niet ondersteund.",
       "invalid_response": "Onverwachte API-respons van epexprijzen.nl.",
       "unknown": "Onbekende fout."
     },
@@ -32,6 +34,8 @@
     },
     "error": {
       "cannot_connect": "Kan geen verbinding maken met epexprijzen.nl. Controleer je internetverbinding.",
+      "rate_limited": "De API-verzoeklimiet is bereikt. Probeer het later opnieuw.",
+      "unknown_provider": "Deze leverancier of combinatie met het prijsinterval wordt niet ondersteund.",
       "invalid_response": "Onverwachte API-respons van epexprijzen.nl.",
       "unknown": "Onbekende fout."
     }
@@ -40,6 +44,9 @@
     "sensor": {
       "current_price": {
         "name": "Huidige prijs"
+      },
+      "current_feed_in": {
+        "name": "Huidige terugleverprijs"
       },
       "today_min": {
         "name": "Laagste prijs vandaag"
