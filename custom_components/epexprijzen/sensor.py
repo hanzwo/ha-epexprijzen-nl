@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -12,11 +12,22 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import (
+    async_track_time_interval,
+    async_track_utc_time_change,
+)
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_INTERVAL, CONF_PROVIDER, DOMAIN, INTERVAL_QUARTERLY, PROVIDERS
+from .const import (
+    CONF_INTERVAL,
+    CONF_PROVIDER,
+    DOMAIN,
+    INTERVAL_HOURLY,
+    INTERVAL_QUARTERLY,
+    PROVIDERS,
+)
 from .coordinator import EpexPrijzenCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -146,14 +157,52 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
         interval = config[CONF_INTERVAL]
         slug = f"{provider}_{interval}"
 
+        self._provider = provider
+        self._interval = interval
         self._attr_unique_id = f"{slug}_{description.key}"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, slug)},
             "name": PROVIDERS.get(provider, provider),
-            "manufacturer": "epexprijzen.nl",
-            "model": f"{PROVIDERS.get(provider, provider)} – {'per kwartier' if interval == INTERVAL_QUARTERLY else 'per uur'}",
+            "entry_type": "service",
+            "model": f"{'Quarterly' if interval == INTERVAL_QUARTERLY else 'Hourly'} Price Data",
             "configuration_url": "https://epexprijzen.nl",
         }
+        self._remove_time_tracker = None
+
+    async def async_added_to_hass(self) -> None:
+        """Run when entity about to be added to hass."""
+        await super().async_added_to_hass()
+
+        # Only set up time-based updates for current_price entity
+        if self.entity_description.key != "current_price":
+            return
+
+        # Schedule updates at period boundaries based on interval type
+        if self._interval == INTERVAL_HOURLY:
+            # Update at the top of every hour (minute=0)
+            self._remove_time_tracker = async_track_utc_time_change(
+                self.hass, self._async_time_update, minute=0, second=0
+            )
+        elif self._interval == INTERVAL_QUARTERLY:
+            # Update every 15 minutes (at :00, :15, :30, :45)
+            self._remove_time_tracker = async_track_time_interval(
+                self.hass, self._async_time_update, timedelta(minutes=15)
+            )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Run when entity will be removed from hass."""
+        await super().async_will_remove_from_hass()
+
+        # Clean up time tracker
+        if self._remove_time_tracker:
+            self._remove_time_tracker()
+            self._remove_time_tracker = None
+
+    @callback
+    def _async_time_update(self, _now: datetime | None = None) -> None:
+        """Update state at period boundaries."""
+        # Trigger state recalculation (native_value property has time-aware logic)
+        self.async_write_ha_state()
 
     @property
     def _today(self) -> list[dict[str, Any]]:
