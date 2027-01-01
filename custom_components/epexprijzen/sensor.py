@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from homeassistant.components.sensor import (
     SensorEntity,
@@ -12,16 +13,26 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_utc_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
-from .const import CONF_INTERVAL, CONF_PROVIDER, DOMAIN, INTERVAL_QUARTERLY, PROVIDERS
+from .api import parse_timestamp
+from .const import (
+    CONF_INTERVAL,
+    CONF_PROVIDER,
+    DOMAIN,
+    INTERVAL_QUARTERLY,
+    PROVIDERS,
+)
 from .coordinator import EpexPrijzenCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
 PRICE_UNIT = "€/kWh"
+MARKET_TIME_ZONE = ZoneInfo("Europe/Amsterdam")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -33,6 +44,13 @@ SENSOR_DESCRIPTIONS: tuple[EpexPrijzenSensorEntityDescription, ...] = (
     EpexPrijzenSensorEntityDescription(
         key="current_price",
         translation_key="current_price",
+        native_unit_of_measurement=PRICE_UNIT,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=4,
+    ),
+    EpexPrijzenSensorEntityDescription(
+        key="current_feed_in",
+        translation_key="current_feed_in",
         native_unit_of_measurement=PRICE_UNIT,
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=4,
@@ -82,33 +100,18 @@ SENSOR_DESCRIPTIONS: tuple[EpexPrijzenSensorEntityDescription, ...] = (
 )
 
 
-def _parse_timestamp(ts: str) -> datetime:
-    """Parse an ISO‑8601 UTC timestamp string into an aware datetime."""
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-
-
-def _find_current_price(entries: list[dict[str, Any]]) -> float | None:
-    """Return the price for the current period (most recent entry whose time ≤ now)."""
-    now = datetime.now(timezone.utc)
-    current: float | None = None
-    for entry in sorted(entries, key=lambda e: e["t"]):
-        if _parse_timestamp(entry["t"]) <= now:
-            current = entry["price"]
-        else:
-            break
-    return current
-
-
-def _find_current_timestamp(entries: list[dict[str, Any]]) -> str | None:
-    """Return the timestamp string of the current period."""
-    now = datetime.now(timezone.utc)
-    current_ts: str | None = None
-    for entry in sorted(entries, key=lambda e: e["t"]):
-        if _parse_timestamp(entry["t"]) <= now:
-            current_ts = entry["t"]
-        else:
-            break
-    return current_ts
+def _find_current_entry(
+    entries: list[dict[str, Any]], now: datetime
+) -> dict[str, Any] | None:
+    """Return the entry covering the current time, if any."""
+    return next(
+        (
+            entry
+            for entry in entries
+            if parse_timestamp(entry["start"]) <= now < parse_timestamp(entry["end"])
+        ),
+        None,
+    )
 
 
 async def async_setup_entry(
@@ -146,30 +149,90 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
         interval = config[CONF_INTERVAL]
         slug = f"{provider}_{interval}"
 
+        self._interval = interval
         self._attr_unique_id = f"{slug}_{description.key}"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, slug)},
             "name": PROVIDERS.get(provider, provider),
-            "manufacturer": "epexprijzen.nl",
-            "model": f"{PROVIDERS.get(provider, provider)} – {'per kwartier' if interval == INTERVAL_QUARTERLY else 'per uur'}",
+            "entry_type": "service",
+            "model": f"{'Quarterly' if interval == INTERVAL_QUARTERLY else 'Hourly'} Price Data",
             "configuration_url": "https://epexprijzen.nl",
         }
+        self._remove_time_tracker = None
+
+    async def async_added_to_hass(self) -> None:
+        """Run when entity about to be added to hass."""
+        await super().async_added_to_hass()
+
+        minutes = [0, 15, 30, 45] if self._interval == INTERVAL_QUARTERLY else [0]
+        self._remove_time_tracker = async_track_utc_time_change(
+            self.hass, self._async_time_update, minute=minutes, second=0
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Run when entity will be removed from hass."""
+        await super().async_will_remove_from_hass()
+
+        if self._remove_time_tracker:
+            self._remove_time_tracker()
+            self._remove_time_tracker = None
+
+    @callback
+    def _async_time_update(self, _now: datetime | None = None) -> None:
+        """Update state at period boundaries."""
+        if self.entity_description.key == "current_price" and _LOGGER.isEnabledFor(logging.DEBUG):
+            current = _find_current_entry(self._today, datetime.now(timezone.utc))
+            if current is None:
+                _LOGGER.debug(
+                    "No active price slot for %s/%s",
+                    self.coordinator.provider,
+                    self.coordinator.interval,
+                )
+            else:
+                _LOGGER.debug(
+                    "Active price slot for %s/%s: %s to %s, price=%s, feed_in=%s EUR/kWh",
+                    self.coordinator.provider,
+                    self.coordinator.interval,
+                    current["start"],
+                    current["end"],
+                    current["price"],
+                    current.get("feed_in", "unavailable"),
+                )
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Keep valid cached prices usable during temporary API failures."""
+        return self.coordinator.data is not None
+
+    def _entries_for_day(self, offset: int) -> list[dict[str, Any]]:
+        """Select cached entries by Dutch market date, including after midnight."""
+        date = datetime.now(MARKET_TIME_ZONE).date() + timedelta(days=offset)
+        data = self.coordinator.data
+        return [
+            entry
+            for entry in data["today"] + data["tomorrow"]
+            if parse_timestamp(entry["start"]).astimezone(MARKET_TIME_ZONE).date() == date
+        ]
 
     @property
     def _today(self) -> list[dict[str, Any]]:
-        return self.coordinator.data.get("today") or []
+        return self._entries_for_day(0)
 
     @property
     def _tomorrow(self) -> list[dict[str, Any]]:
-        return self.coordinator.data.get("tomorrow") or []
+        return self._entries_for_day(1)
 
     @property
     def native_value(self) -> float | None:
         """Return the sensor value."""
         key = self.entity_description.key
 
-        if key == "current_price":
-            return _find_current_price(self._today)
+        if key in ("current_price", "current_feed_in"):
+            current = _find_current_entry(self._today, datetime.now(timezone.utc))
+            if current is None:
+                return None
+            return current.get("price" if key == "current_price" else "feed_in")
 
         if key == "today_min":
             if not self._today:
@@ -213,12 +276,24 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
         attrs: dict[str, Any] = {}
 
         if key == "current_price":
-            # Expose full price lists so apexcharts-card can read them directly.
             attrs["today"] = self._today
             attrs["tomorrow"] = self._tomorrow if self._tomorrow else None
-            attrs["energy_tax"] = data.get("energy_tax")
-            attrs["provider_charge"] = data.get("provider_charge")
-            attrs["current_period"] = _find_current_timestamp(self._today)
+            current = _find_current_entry(self._today, datetime.now(timezone.utc))
+            attrs["current_period"] = current["start"] if current else None
+            market_date = datetime.now(MARKET_TIME_ZONE).date()
+            for field in ("energy_tax", "provider_charge"):
+                attrs[field] = None
+                for source, prefix in (("today", ""), ("tomorrow", "tomorrow_")):
+                    entries = data[source]
+                    if (
+                        entries
+                        and parse_timestamp(entries[0]["start"])
+                        .astimezone(MARKET_TIME_ZONE)
+                        .date()
+                        == market_date
+                    ):
+                        attrs[field] = data.get(f"{prefix}{field}")
+                        break
 
         elif key in ("today_min", "today_max"):
             entries = self._today
@@ -230,9 +305,9 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
                 )
                 match = next((e for e in entries if e["price"] == target_price), None)
                 if match:
-                    attrs["timestamp"] = match["t"]
-                    dt = _parse_timestamp(match["t"])
-                    local_dt = dt.astimezone()
+                    attrs["timestamp"] = match["start"]
+                    dt = parse_timestamp(match["start"])
+                    local_dt = dt_util.as_local(dt)
                     attrs["local_time"] = local_dt.strftime("%H:%M")
 
         elif key in ("tomorrow_min", "tomorrow_max"):
@@ -245,9 +320,9 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
                 )
                 match = next((e for e in entries if e["price"] == target_price), None)
                 if match:
-                    attrs["timestamp"] = match["t"]
-                    dt = _parse_timestamp(match["t"])
-                    local_dt = dt.astimezone()
+                    attrs["timestamp"] = match["start"]
+                    dt = parse_timestamp(match["start"])
+                    local_dt = dt_util.as_local(dt)
                     attrs["local_time"] = local_dt.strftime("%H:%M")
 
         return attrs

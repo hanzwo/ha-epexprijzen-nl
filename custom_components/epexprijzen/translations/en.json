@@ -12,6 +12,8 @@
     },
     "error": {
       "cannot_connect": "Unable to connect to epexprijzen.nl. Check your internet connection.",
+      "rate_limited": "The API rate limit has been reached. Try again later.",
+      "unknown_provider": "This provider or combination with the price interval is not supported.",
       "invalid_response": "Unexpected API response from epexprijzen.nl.",
       "unknown": "Unknown error."
     },
@@ -32,6 +34,8 @@
     },
     "error": {
       "cannot_connect": "Unable to connect to epexprijzen.nl. Check your internet connection.",
+      "rate_limited": "The API rate limit has been reached. Try again later.",
+      "unknown_provider": "This provider or combination with the price interval is not supported.",
       "invalid_response": "Unexpected API response from epexprijzen.nl.",
       "unknown": "Unknown error."
     }
@@ -40,6 +44,9 @@
     "sensor": {
       "current_price": {
         "name": "Current price"
+      },
+      "current_feed_in": {
+        "name": "Current feed-in price"
       },
       "today_min": {
         "name": "Lowest price today"
