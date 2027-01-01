@@ -1,6 +1,7 @@
 """Sensor platform for epexprijzen.nl."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -27,6 +28,8 @@ from .const import (
     PROVIDERS,
 )
 from .coordinator import EpexPrijzenCoordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 PRICE_UNIT = "€/kWh"
 MARKET_TIME_ZONE = ZoneInfo("Europe/Amsterdam")
@@ -177,6 +180,24 @@ class EpexPrijzenSensor(CoordinatorEntity[EpexPrijzenCoordinator], SensorEntity)
     @callback
     def _async_time_update(self, _now: datetime | None = None) -> None:
         """Update state at period boundaries."""
+        if self.entity_description.key == "current_price" and _LOGGER.isEnabledFor(logging.DEBUG):
+            current = _find_current_entry(self._today, datetime.now(timezone.utc))
+            if current is None:
+                _LOGGER.debug(
+                    "No active price slot for %s/%s",
+                    self.coordinator.provider,
+                    self.coordinator.interval,
+                )
+            else:
+                _LOGGER.debug(
+                    "Active price slot for %s/%s: %s to %s, price=%s, feed_in=%s EUR/kWh",
+                    self.coordinator.provider,
+                    self.coordinator.interval,
+                    current["start"],
+                    current["end"],
+                    current["price"],
+                    current.get("feed_in", "unavailable"),
+                )
         self.async_write_ha_state()
 
     @property

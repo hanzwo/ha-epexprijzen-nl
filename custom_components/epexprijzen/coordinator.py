@@ -35,4 +35,11 @@ class EpexPrijzenCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             return await self._api.async_get_prices(self.provider, self.interval)
         except APIError as err:
+            _LOGGER.debug(
+                "Price refresh failed for %s/%s; %s: %s",
+                self.provider,
+                self.interval,
+                "using cached prices" if self.data is not None else "no cached prices available",
+                err,
+            )
             raise UpdateFailed(str(err)) from err

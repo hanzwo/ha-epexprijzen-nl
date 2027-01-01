@@ -142,6 +142,19 @@ Prices are fetched from the [epexprijzen.nl API v2](https://epexprijzen.nl/api-d
 
 API v2 no longer lists Atoom Alliantie. An existing entry for an unsupported provider cannot load until a supported provider is selected in its options; it is not changed automatically.
 
+## Debug logging
+
+In Home Assistant, open **Settings → Devices & services → epexprijzen.nl** and select **Enable debug logging** from the integration menu. Disable it again to download the log. Alternatively, add the following to `configuration.yaml` and restart Home Assistant (if `logger` is already configured, add only the entry under its existing `logs`):
+
+```yaml
+logger:
+  default: warning
+  logs:
+    custom_components.epexprijzen: debug
+```
+
+Debug logs include API request status and timing, rate limiting, price counts, cache use, and current time slots and prices. Review logs before sharing them.
+
 ## Tests
 
 With Python 3.13, install `requirements_test.txt` in a virtual environment and run `python -m pytest`.

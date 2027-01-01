@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from datetime import datetime
@@ -14,6 +15,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import API_CLIENT, API_URL, DOMAIN, USER_AGENT
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -77,23 +80,52 @@ class EpexPrijzenAPI:
         async with self._lock:
             now = time.monotonic()
             if now < self._retry_after:
+                _LOGGER.debug(
+                    "Skipping API request for %s/%s: rate limit retry in %.1f seconds",
+                    provider,
+                    interval,
+                    self._retry_after - now,
+                )
                 raise APIError(
                     f"API rate limit reached; retry in {math.ceil(self._retry_after - now)} seconds",
                     error_key="rate_limited",
                 )
-            await asyncio.sleep(max(0, self._next_request - now))
+            delay = max(0, self._next_request - now)
+            if delay:
+                _LOGGER.debug(
+                    "Delaying API request for %s/%s by %.1f seconds",
+                    provider,
+                    interval,
+                    delay,
+                )
+            await asyncio.sleep(delay)
             self._next_request = time.monotonic() + 6.1
             session = async_get_clientsession(self.hass)
+            started = time.monotonic()
+            _LOGGER.debug("Requesting prices for %s/%s", provider, interval)
             try:
                 async with session.get(
                     API_URL.format(provider=provider, interval=interval),
                     headers={"User-Agent": USER_AGENT},
                     timeout=aiohttp.ClientTimeout(total=10),
                 ) as response:
+                    _LOGGER.debug(
+                        "API response for %s/%s: HTTP %s headers after %.2f seconds",
+                        provider,
+                        interval,
+                        response.status,
+                        time.monotonic() - started,
+                    )
                     if response.status == 429:
                         retry_header = response.headers.get("Retry-After", "")
                         retry = int(retry_header) if retry_header.isdecimal() else 60
                         self._retry_after = time.monotonic() + max(retry, 1)
+                        _LOGGER.debug(
+                            "API rate limit for %s/%s: retry in %s seconds",
+                            provider,
+                            interval,
+                            max(retry, 1),
+                        )
                         raise APIError(
                             f"API rate limit reached; retry in {retry} seconds",
                             error_key="rate_limited",
@@ -106,13 +138,31 @@ class EpexPrijzenAPI:
                     response.raise_for_status()
                     data = await response.json()
             except (aiohttp.ContentTypeError, json.JSONDecodeError, UnicodeDecodeError) as err:
+                _LOGGER.debug("Invalid API response for %s/%s: %s", provider, interval, err)
                 raise APIError(f"Invalid API response: {err}", error_key="invalid_response") from err
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                _LOGGER.debug(
+                    "API request for %s/%s failed after %.2f seconds: %s",
+                    provider,
+                    interval,
+                    time.monotonic() - started,
+                    err,
+                )
                 raise APIError(f"Error communicating with epexprijzen.nl: {err}") from err
             try:
-                return _validate_response(data)
+                data = _validate_response(data)
             except (TypeError, ValueError, OverflowError) as err:
+                _LOGGER.debug("Invalid API response for %s/%s: %s", provider, interval, err)
                 raise APIError(f"Invalid API response: {err}", error_key="invalid_response") from err
+            _LOGGER.debug(
+                "Received prices for %s/%s: %s today slots, %s tomorrow slots in %.2f seconds",
+                provider,
+                interval,
+                len(data["today"]),
+                len(data["tomorrow"]),
+                time.monotonic() - started,
+            )
+            return data
 
 
 def get_api(hass: HomeAssistant) -> EpexPrijzenAPI:

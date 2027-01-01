@@ -1,5 +1,6 @@
 """Tests for the epexprijzen API v2 integration."""
 
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -35,8 +36,9 @@ def prices():
     }
 
 
-async def test_sensor_boundaries_and_midnight(hass, freezer, prices):
+async def test_sensor_boundaries_and_midnight(hass, freezer, prices, caplog):
     """Existing sensors and the new feed-in sensor update without an API call."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     freezer.move_to("2027-01-01 22:50:00+00:00")
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -77,22 +79,31 @@ async def test_sensor_boundaries_and_midnight(hass, freezer, prices):
         assert float(hass.states.get(entity_ids["today_min"]).state) == 0.1
         assert hass.states.get(entity_ids["tomorrow_min"]).state == "unknown"
         assert float(hass.states.get(entity_ids["current_feed_in"]).state) == -0.01
+        assert (
+            "Active price slot for engie/quarterly: 2027-01-01T23:00:00Z to "
+            "2027-01-01T23:15:00Z, price=0.2, feed_in=-0.01 EUR/kWh"
+        ) in caplog.text
 
         freezer.move_to("2027-01-01 23:15:00+00:00")
         async_fire_time_changed(hass, datetime(2027, 1, 1, 23, 15, tzinfo=timezone.utc))
         await hass.async_block_till_done()
         assert float(hass.states.get(entity_ids["current_price"]).state) == 0.1
         assert hass.states.get(entity_ids["current_feed_in"]).state == "unknown"
+        assert "price=0.1, feed_in=unavailable EUR/kWh" in caplog.text
         assert fetch.call_count == 1
 
         freezer.move_to("2027-01-01 23:30:00+00:00")
         async_fire_time_changed(hass, datetime(2027, 1, 1, 23, 30, tzinfo=timezone.utc))
         await hass.async_block_till_done()
         assert hass.states.get(entity_ids["current_price"]).state == "unknown"
+        assert "No active price slot for engie/quarterly" in caplog.text
+        slot_logs = [record for record in caplog.records if "price slot for engie/quarterly" in record.message]
+        assert len(slot_logs) == 3
 
 
-async def test_cached_data_survives_failed_refresh(hass, freezer, prices):
+async def test_cached_data_survives_failed_refresh(hass, freezer, prices, caplog):
     """A failed refresh does not prevent cached tomorrow data rolling over."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     freezer.move_to("2027-01-01 22:50:00+00:00")
     entry = MockConfigEntry(domain=DOMAIN, data={"provider": "engie", "price_interval": "hourly"})
     entry.add_to_hass(hass)
@@ -105,6 +116,7 @@ async def test_cached_data_survives_failed_refresh(hass, freezer, prices):
         await hass.async_block_till_done()
         coordinator = hass.data[DOMAIN][entry.entry_id]
         await coordinator.async_refresh()
+        assert "Price refresh failed for engie/hourly; using cached prices: Connection failed" in caplog.text
         freezer.move_to("2027-01-01 23:00:00+00:00")
         async_fire_time_changed(hass, datetime(2027, 1, 1, 23, 0, tzinfo=timezone.utc))
         await hass.async_block_till_done()
@@ -173,10 +185,11 @@ class FakeResponse:
         return self.data
 
 
-async def test_client_rate_limit_and_headers(hass, prices, monkeypatch):
+async def test_client_rate_limit_and_headers(hass, prices, monkeypatch, caplog):
     """429 blocks all requests on the shared client until Retry-After."""
     import custom_components.epexprijzen.api as api
 
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(api.asyncio, "sleep", AsyncMock())
@@ -195,6 +208,49 @@ async def test_client_rate_limit_and_headers(hass, prices, monkeypatch):
     assert await client.async_get_prices("engie", "quarterly") == prices
     assert get.call_args.args[0] == API_URL.format(provider="engie", interval="quarterly")
     assert get.call_args.kwargs["headers"]["User-Agent"] == USER_AGENT
+    assert "API response for engie/quarterly: HTTP 429 headers after" in caplog.text
+    assert "API rate limit for engie/quarterly: retry in 30 seconds" in caplog.text
+    assert "Skipping API request for tibber/hourly: rate limit retry in 1.0 seconds" in caplog.text
+    assert "API response for engie/quarterly: HTTP 200 headers after" in caplog.text
+    assert "Received prices for engie/quarterly: 1 today slots, 2 tomorrow slots" in caplog.text
+    assert "2027-01-01T22:45:00Z" not in caplog.text
+
+
+async def test_client_logs_request_spacing(hass, prices, monkeypatch, caplog):
+    """A delayed request is visible without logging its response body."""
+    import custom_components.epexprijzen.api as api
+
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(api.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        api,
+        "async_get_clientsession",
+        lambda hass: SimpleNamespace(get=lambda *args, **kwargs: FakeResponse(200, prices)),
+    )
+    client = EpexPrijzenAPI(hass)
+    await client.async_get_prices("engie", "quarterly")
+    await client.async_get_prices("tibber", "hourly")
+    assert "Delaying API request for tibber/hourly by 6.1 seconds" in caplog.text
+
+
+async def test_debug_logging_can_be_enabled(hass, prices, monkeypatch, caplog):
+    """The integration logger controls the new request diagnostics."""
+    import custom_components.epexprijzen.api as api
+
+    monkeypatch.setattr(api.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        api,
+        "async_get_clientsession",
+        lambda hass: SimpleNamespace(get=lambda *args, **kwargs: FakeResponse(200, prices)),
+    )
+    client = EpexPrijzenAPI(hass)
+    caplog.set_level(logging.INFO, logger="custom_components.epexprijzen")
+    await client.async_get_prices("engie", "quarterly")
+    assert "Requesting prices for engie/quarterly" not in caplog.text
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
+    await client.async_get_prices("engie", "quarterly")
+    assert "Requesting prices for engie/quarterly" in caplog.text
 
 
 async def test_unknown_provider(hass, monkeypatch):
@@ -210,10 +266,11 @@ async def test_unknown_provider(hass, monkeypatch):
     assert await _test_connection(hass, "atoom-alliantie", "hourly") == "unknown_provider"
 
 
-async def test_invalid_api_response(hass, monkeypatch):
+async def test_invalid_api_response(hass, monkeypatch, caplog):
     """A malformed successful response is reported as an API error."""
     import custom_components.epexprijzen.api as api
 
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     monkeypatch.setattr(
         api,
         "async_get_clientsession",
@@ -222,12 +279,14 @@ async def test_invalid_api_response(hass, monkeypatch):
     with pytest.raises(APIError) as error:
         await EpexPrijzenAPI(hass).async_get_prices("engie", "quarterly")
     assert error.value.error_key == "invalid_response"
+    assert "Invalid API response for engie/quarterly: tomorrow must be a list" in caplog.text
 
 
-async def test_api_timeout(hass, monkeypatch):
+async def test_api_timeout(hass, monkeypatch, caplog):
     """Timeouts are surfaced to the coordinator and configuration flow."""
     import custom_components.epexprijzen.api as api
 
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     def timeout(*args, **kwargs):
         raise TimeoutError("request timed out")
 
@@ -237,6 +296,7 @@ async def test_api_timeout(hass, monkeypatch):
     with pytest.raises(APIError, match="timed out") as error:
         await EpexPrijzenAPI(hass).async_get_prices("engie", "quarterly")
     assert error.value.error_key == "cannot_connect"
+    assert "API request for engie/quarterly failed after" in caplog.text
 
 
 async def test_config_flow_uses_v2_client(hass, prices):
@@ -257,8 +317,9 @@ async def test_config_flow_uses_v2_client(hass, prices):
         fetch.assert_awaited_with("engie", "quarterly")
 
 
-async def test_existing_unsupported_provider_can_change_options(hass, prices):
+async def test_existing_unsupported_provider_can_change_options(hass, prices, caplog):
     """An unsupported existing entry can be changed without replacing it."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.epexprijzen")
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"provider": "atoom-alliantie", "price_interval": "hourly"},
@@ -276,6 +337,7 @@ async def test_existing_unsupported_provider_can_change_options(hass, prices):
         side_effect=get_prices,
     ):
         assert not await hass.config_entries.async_setup(entry.entry_id)
+        assert "Price refresh failed for atoom-alliantie/hourly; no cached prices available" in caplog.text
         result = await hass.config_entries.options.async_init(entry.entry_id)
         assert result["type"] == "form"
         result = await hass.config_entries.options.async_configure(
